@@ -23,6 +23,7 @@ Optional env vars:
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -30,9 +31,15 @@ import re
 import sys
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
 import httpx
+
+try:
+    import fcntl
+except ImportError:  # Windows: no flock — single-gateway-per-host is then assumed
+    fcntl = None  # type: ignore[assignment]
 
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import (
@@ -86,6 +93,63 @@ def parse_send_target(ref: str):
     return None
 
 _rpc_seq = 0
+
+
+# ---------------------------------------------------------------------------
+# Single-poller guard (machine-wide, per Status account)
+#
+# The gateway's multiplex can auto-enable this platform for a served profile
+# while the group-agent bootstrap is still writing that profile's
+# `platforms.status.enabled: false` (ordering race, Dec 2026 incident), and a
+# config rescan never stops an already-running adapter. Both paths end at the
+# same place: two pollers on one shared status-backend account, every inbound
+# message dispatched twice. This lock is the plugin-side backstop that makes a
+# duplicate poller impossible regardless of config timing: whoever holds it
+# polls; every other contender for the same keyUID stays down.
+#
+# flock() (not fcntl record locks) is deliberate: it serializes between
+# separate open file descriptions even within one process, which is exactly
+# the in-process multiplex case. The kernel releases it automatically if the
+# holder dies, so a lock file's mere existence never blocks anyone.
+# ---------------------------------------------------------------------------
+
+def poller_lock_path(key_uid: str, home: Optional[str] = None) -> Path:
+    """Lock file for one Status account — shared by ALL Hermes homes on this
+    machine (profiles included), keyed by keyUID so two accounts never
+    contend."""
+    root = Path(home) if home else group_agents._default_home()
+    tag = hashlib.sha256((key_uid or "").encode("utf-8")).hexdigest()[:16] or "account"
+    return root / "runtime" / f"status-poller-{tag}.lock"
+
+
+def acquire_poller_lock(key_uid: str, *, home: Optional[str] = None) -> Optional[int]:
+    """Take the single-poller lock for *key_uid*.
+
+    Returns the held fd, or None when another live adapter already holds it.
+    Returns -1 on platforms without flock (lockless single-gateway assumption).
+    """
+    if fcntl is None:
+        return -1
+    path = poller_lock_path(key_uid, home)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def release_poller_lock(fd: Optional[int]) -> None:
+    if fcntl is None or fd is None or fd < 0:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 def _is_status_pubkey(value: str) -> bool:
@@ -256,6 +320,8 @@ class StatusAdapter(BasePlatformAdapter):
         self._startup_task: Optional[asyncio.Task] = None
         self._polling = False
         self._messenger_ready = False
+        # Single-poller guard: held flock fd (None = not held; -1 = lockless platform).
+        self._poller_lock_fd: Optional[int] = None
 
     # -----------------------------------------------------------------------
     # Lifecycle
@@ -264,6 +330,21 @@ class StatusAdapter(BasePlatformAdapter):
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         # ``is_reconnect`` is passed by the reconnect watcher (core >= 2026-11); Status
         # has no server-side update queue to preserve, so a reconnect is a cold connect.
+        # Single-poller guard FIRST: a second live adapter for the same Status account
+        # (multiplex profile auto-enabled mid-race, second gateway process) must not
+        # touch the backend at all — it dispatches duplicates. See the lock block above.
+        if not self._acquire_poller_lock():
+            lock_path = poller_lock_path(self.key_uid)
+            reason = (
+                f"another Status adapter already owns the poller for keyUID "
+                f"{self.key_uid[:20]}… (lock {lock_path} is held) — this instance "
+                f"stays down; the config-disabled profile adapter case is expected"
+            )
+            logger.warning("Status: %s", reason)
+            if getattr(self, "_fatal_error_handler", None) is not None:
+                self._set_fatal_error("status_poller_duplicate", reason, retryable=False)
+                await self._notify_fatal_error()
+            return False
         self._client = httpx.AsyncClient(timeout=30.0)
 
         logger.info("Status: waiting for status-backend on port %d…", self.port)
@@ -483,7 +564,26 @@ class StatusAdapter(BasePlatformAdapter):
                 (logger.warning if first else logger.debug)(
                     "Status: accepting contact request from %s… failed: %s", pk[:20], e)
 
+    def _acquire_poller_lock(self) -> bool:
+        """Take this account's machine-wide single-poller lock (idempotent).
+
+        True = this instance may poll. False = another live adapter (multiplex
+        profile sibling, or a second gateway process) already holds it.
+        """
+        if self._poller_lock_fd is not None:
+            return True  # already held by this instance (reconnect without disconnect)
+        fd = acquire_poller_lock(self.key_uid)
+        if fd is None:
+            return False
+        self._poller_lock_fd = fd
+        return True
+
+    def _release_poller_lock(self) -> None:
+        release_poller_lock(self._poller_lock_fd)
+        self._poller_lock_fd = None
+
     async def disconnect(self) -> None:
+        self._release_poller_lock()
         self._running = False
         for task in (self._poll_task, self._ws_task, self._startup_task):
             if task:
