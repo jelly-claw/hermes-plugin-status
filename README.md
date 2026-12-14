@@ -91,9 +91,10 @@ docker build -t status-backend:$STATUS_GO \
 # Run (starts on boot and restarts on crash; no systemd unit needed)
 mkdir -p ~/.status-backend/data
 docker run -d --name status-backend --restart unless-stopped \
-  -p 127.0.0.1:21405:21405 \
+  -p 127.0.0.1:21405:21405 -p 127.0.0.1:21406:21406 \
   --user "$(id -u):$(id -g)" -e HOME=/usr/status-user \
   -e GOMEMLIMIT=700MiB \
+  -e STATUS_GO_MEDIA_SERVER_HOST=0.0.0.0 -e STATUS_GO_MEDIA_SERVER_PORT=21406 \
   -v "$HOME/.status-backend:$HOME/.status-backend" \
   status-backend:$STATUS_GO \
   status-backend --address 0.0.0.0:21405
@@ -107,6 +108,13 @@ What the flags are for:
   bot. Never shorten it to `-p 21405:21405`, which exposes it to your whole network.
   Inside the container the backend listens on `0.0.0.0`; it has to, for Docker to forward
   the port.
+- **`-p 127.0.0.1:21406:21406` and the two `STATUS_GO_MEDIA_SERVER_*` variables** let the
+  plugin download photos. status-go serves message images from its own media server, which
+  by default listens on a random port inside the container. These pin it to 21406 (the same
+  approach as [status-python-sdk](https://github.com/status-im/status-python-sdk)) and
+  publish it on this machine's localhost only, for the same reason as the API port. Without
+  them the agent still gets a photo's caption, plus a note that the photo couldn't be
+  downloaded. Use `STATUS_MEDIA_PORT` in `.env` if you pick another port.
 - **No `--network host`:** on Docker Desktop (macOS, Windows, or Linux), "host" means
   Docker's internal VM, so the API would be unreachable from your machine. Waku only makes
   outgoing connections, which work fine on Docker's default network.
