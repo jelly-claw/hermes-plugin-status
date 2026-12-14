@@ -14,6 +14,8 @@ Required env vars:
 
 Optional env vars:
   STATUS_PORT         - status-backend HTTP port (default: 21405)
+  STATUS_MEDIA_PORT   - status-go media server port published on 127.0.0.1, used to
+                        download photos (default: 21406; see README "Run status-backend")
   STATUS_PROFILE_NAME - Display name to maintain on the Status profile
   STATUS_ALLOW_FROM   - Space/comma-separated admin public keys (0x04...)
                         When set: DMs only from listed keys; groups only when
@@ -32,7 +34,8 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -47,6 +50,7 @@ from gateway.platforms.base import (
     MessageEvent,
     MessageType,
     SendResult,
+    cache_image_from_bytes_async,
 )
 
 from . import group_agents
@@ -68,6 +72,15 @@ _PUBKEY_RE = re.compile(r"^0x(?:04|00)[0-9a-fA-F]+$")
 _GROUP_MEMBER_KEY_FIELDS = ("id", "publicKey", "pubKey", "pk", "key")
 # Structural Status mentions appear in message text as "@0x04<130 hex chars>".
 _MENTION_TOKEN_RE = re.compile(r"@(0x(?:04|00)[0-9a-fA-F]{40,})")
+
+# Message contentType values the adapter delivers (status-go protobuf ChatMessage).
+CONTENT_TEXT = 1
+CONTENT_IMAGE = 7
+# status-go's media server serves photo bytes. The container pins it to this port
+# (STATUS_GO_MEDIA_SERVER_PORT) and publishes it on 127.0.0.1 only — see README.
+DEFAULT_MEDIA_PORT = 21406
+PHOTO_UNAVAILABLE_NOTE = "[A photo was attached but could not be downloaded.]"
+_IMAGE_EXT = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/gif": ".gif"}
 
 # send_message target syntax (PlatformEntry.target_ref_syntax_fn). Two native
 # forms, both explicit targets:
@@ -154,6 +167,49 @@ def release_poller_lock(fd: Optional[int]) -> None:
 
 def _is_status_pubkey(value: str) -> bool:
     return bool(_PUBKEY_RE.match(value or ""))
+
+
+def _image_urls(msg: Dict) -> List[str]:
+    """A photo message's image URL(s): status-go sends one string; a merged album, a list."""
+    raw = msg.get("image")
+    urls = raw if isinstance(raw, list) else [raw]
+    return [u for u in urls if isinstance(u, str) and u]
+
+
+def _media_fetch_url(url: str, media_port: int) -> str:
+    """Point a media-server URL at the port published on this machine.
+
+    status-go advertises the host/port it bound inside the container; only the path and
+    query are kept, and the request goes to 127.0.0.1:<media_port>, where Docker
+    publishes the media server.
+    """
+    parts = urlsplit(url)
+    query = f"?{parts.query}" if parts.query else ""
+    return f"https://127.0.0.1:{media_port}{parts.path}{query}"
+
+
+def _group_albums(messages: List[Dict]) -> List[Dict]:
+    """Merge photo messages that share an albumId into one message, keeping order.
+
+    status-go delivers an album as one message per image (same albumId); the agent should
+    get one turn with all the images and the album's caption.
+    """
+    out: List[Dict] = []
+    albums: Dict[str, Dict] = {}
+    for msg in messages:
+        album_id = msg.get("albumId") if msg.get("contentType") == CONTENT_IMAGE else None
+        if not album_id:
+            out.append(msg)
+            continue
+        merged = albums.get(album_id)
+        if merged is None:
+            albums[album_id] = merged = {**msg, "image": _image_urls(msg)}
+            out.append(merged)
+            continue
+        merged["image"].extend(_image_urls(msg))
+        merged["text"] = merged.get("text") or msg.get("text") or ""
+        merged["mentioned"] = bool(merged.get("mentioned") or msg.get("mentioned"))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -290,6 +346,7 @@ class StatusAdapter(BasePlatformAdapter):
         self.data_dir = os.path.expanduser(os.path.expandvars(
             os.getenv("STATUS_DATA_DIR", extra.get("data_dir", ""))))
         self.profile_name = os.getenv("STATUS_PROFILE_NAME", extra.get("profile_name", "")).strip()
+        self.media_port = int(os.getenv("STATUS_MEDIA_PORT", extra.get("media_port", DEFAULT_MEDIA_PORT)))
         self.assistant_name = os.getenv("ASSISTANT_NAME", "Jelly")
         # Wake-word fallback for group chats: a typed "@Jelly" (no structural
         # mention selected) should still address the bot.
@@ -754,15 +811,16 @@ class StatusAdapter(BasePlatformAdapter):
 
         self._last_seen_id[chat_id] = new_messages[-1]["id"]
 
-        for msg in new_messages:
+        for msg in _group_albums(new_messages):
             if self._is_deliverable(msg):
                 await self._dispatch(chat, chat_id, msg, is_group)
 
     def _is_deliverable(self, msg: Dict) -> bool:
-        if msg.get("contentType") != 1:
+        content_type = msg.get("contentType")
+        if content_type not in (CONTENT_TEXT, CONTENT_IMAGE):
             return False
         text = msg.get("text") or ""
-        if not text:
+        if content_type == CONTENT_TEXT and not text:  # a photo's caption is optional
             return False
         if self._bot_pubkey and msg.get("from") == self._bot_pubkey:
             return False
@@ -774,6 +832,7 @@ class StatusAdapter(BasePlatformAdapter):
         sender = msg.get("from", "")
         sender_name = msg.get("alias") or sender[:10]
         text = msg.get("text", "")
+        is_photo = msg.get("contentType") == CONTENT_IMAGE
         chat_type = "group" if is_group else "dm"
         chat_name = chat.get("name") or (chat_id[:20] if is_group else sender_name)
 
@@ -796,14 +855,16 @@ class StatusAdapter(BasePlatformAdapter):
 
             if not self._is_group_triggered(msg):
                 # Unaddressed group chatter: record as observed context on the
-                # group's shared session, don't wake the agent.
+                # group's shared session, don't wake the agent. An unaddressed
+                # photo is recorded by caption only — never downloaded.
+                observed = f"[photo] {text}".strip() if is_photo else text
                 self._observe_group_message(
-                    chat_id, chat_name, profile, sender, sender_name, text, msg
+                    chat_id, chat_name, profile, sender, sender_name, observed, msg
                 )
                 return
 
             text = self._clean_group_text(text)
-            if not text:
+            if not text and not is_photo:  # a photo may carry only the mention
                 return
             text = self._attributed_text(sender_name, sender, text)
             channel_prompt = self._group_channel_prompt(chat_name)
@@ -828,20 +889,57 @@ class StatusAdapter(BasePlatformAdapter):
                   else self.build_source(**fields))
         profile = getattr(source, "profile", None) or None  # where the gateway will run it
 
+        media_urls: List[str] = []
+        media_types: List[str] = []
+        if is_photo:
+            media_urls, media_types, failures = await self._fetch_images(msg)
+            if failures:
+                # Never drop the request: the agent still gets the caption and can
+                # say honestly that it could not see the photo.
+                text = f"{text}\n{PHOTO_UNAVAILABLE_NOTE}" if text else PHOTO_UNAVAILABLE_NOTE
+
         event = MessageEvent(
             source=source,
             text=text,
-            message_type=MessageType.TEXT,
+            message_type=MessageType.PHOTO if media_urls else MessageType.TEXT,
             message_id=msg.get("id"),
             timestamp=timestamp,
             channel_prompt=channel_prompt,
+            media_urls=media_urls,
+            media_types=media_types,
         )
 
         logger.info(
-            "Status: ← %s in %s (profile=%s): %s",
+            "Status: ← %s in %s (profile=%s): %s%s",
             sender[:16], chat_id[:16], profile or "default", text[:60],
+            f" [photo×{len(media_urls)}]" if media_urls else "",
         )
         await self.handle_message(event)
+
+    async def _fetch_images(self, msg: Dict) -> Tuple[List[str], List[str], int]:
+        """Download a photo message's image(s) from status-go's media server into Hermes'
+        image cache. Returns (cached paths, MIME types, failure count); never raises."""
+        paths: List[str] = []
+        mime_types: List[str] = []
+        failures = 0
+        # The media server's TLS certificate is self-signed and regenerated on every
+        # backend start; the request never leaves this machine (127.0.0.1 only).
+        async with httpx.AsyncClient(verify=False, timeout=30.0) as client:
+            for url in _image_urls(msg):
+                try:
+                    resp = await client.get(_media_fetch_url(url, self.media_port))
+                    resp.raise_for_status()
+                    mime = resp.headers.get("content-type", "").split(";")[0].strip().lower()
+                    if not mime.startswith("image/"):
+                        mime = "image/jpeg"
+                    ext = _IMAGE_EXT.get(mime, ".jpg")
+                    paths.append(await cache_image_from_bytes_async(resp.content, ext))
+                    mime_types.append(mime)
+                except Exception as e:
+                    failures += 1
+                    logger.warning("Status: could not download photo (…%s) from port %d: %s",
+                                   url[-12:], self.media_port, e)
+        return paths, mime_types, failures
 
     # -----------------------------------------------------------------------
     # Group trigger gate + observed context (OpenClaw-style group UX)

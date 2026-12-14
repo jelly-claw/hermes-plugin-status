@@ -254,7 +254,7 @@ PY=~/.hermes/hermes-agent/venv/bin/python
 # installs without a venv (managed Python behind a launcher):
 # PY=$(~/.hermes/hermes-agent/.hermes/bin/hermes --print-runtime-command | sed -E 's/^\["([^"]+)".*/\1/')
 $PY -c 'import importlib.util as u,sys
-for f in ["test_send_targets.py","test_profile_routes.py","test_session_recovery.py"]:
+for f in ["test_send_targets.py","test_profile_routes.py","test_session_recovery.py","test_photos.py"]:
     s=u.spec_from_file_location(f[:-3],f); m=u.module_from_spec(s); s.loader.exec_module(m)
     for n,fn in vars(m).items():
         if n.startswith("test_"): fn(); print("PASS",n)'

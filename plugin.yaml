@@ -18,6 +18,8 @@ requires_env:
 optional_env:
   - name: STATUS_PORT
     description: "status-backend HTTP port (default: 21405)"
+  - name: STATUS_MEDIA_PORT
+    description: "status-go media server port published on 127.0.0.1, for downloading photos (default: 21406)"
   - name: STATUS_PROFILE_NAME
     description: "Display name to maintain on the Status profile"
   - name: STATUS_ALLOW_FROM
