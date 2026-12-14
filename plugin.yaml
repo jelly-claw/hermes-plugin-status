@@ -1,7 +1,7 @@
 name: status
 label: Status
 kind: platform
-version: 1.0.0
+version: 1.1.0
 description: >
   Status messenger platform adapter for Hermes — decentralized, E2E-encrypted
   messaging over Waku/Ethereum via a local status-backend (HTTP/RPC on
